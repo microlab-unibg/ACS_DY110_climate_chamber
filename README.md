@@ -11,10 +11,9 @@ Questa guida è pensata per chi non ha mai usato la libreria.
 
 | File | Cos'è |
 |---|---|
-| `ACS_DY110.py` | Libreria **originale**, usata finora. Funziona, non è stata toccata. |
-| `ACS_DY110_optimized.py` | Stessa identica libreria, **ottimizzata** (vedi §6). Stessi nomi di funzione: è un sostituto drop-in. **Consigliata per i nuovi script.** |
-| `test_program.py` | Script di prova originale (per lo più esempi commentati) usato con `ACS_DY110.py`. |
-| `example_optimized.py` | Esempio pulito e **eseguibile** di un test completo con `ACS_DY110_optimized.py`: controllo allarmi, avvio camera, logging su CSV in un thread, spegnimento. Punto di partenza consigliato per un nuovo script. |
+| `ACS_DY110.py` | La libreria. Da importare nei tuoi script. |
+| `example.py` | Esempio pulito ed **eseguibile** di un test completo: controllo allarmi, avvio camera, logging su CSV in un thread, spegnimento. Punto di partenza consigliato per un nuovo script. |
+| `legacy/` | Versione precedente della libreria e il relativo script di prova, mantenuti per compatibilità con script già esistenti che la usano ancora. Per nuovi script, usare sempre `ACS_DY110.py` in cima alla repo. |
 
 Non servono pacchetti esterni: solo libreria standard di Python 3
 (`socket`, `struct`, `csv`, `logging`, `threading`, ...).
@@ -34,11 +33,10 @@ vedi la sezione "Problemi comuni" più sotto.
 
 ## 3. Avvio rapido
 
-Copia `ACS_DY110_optimized.py` nella cartella del tuo script e importa
-tutto con:
+Copia `ACS_DY110.py` nella cartella del tuo script e importa tutto con:
 
 ```python
-from ACS_DY110_optimized import *
+from ACS_DY110 import *
 ```
 
 ### Leggere lo stato
@@ -91,7 +89,7 @@ csvfile.close()
 ```
 
 Per un esempio completo con tutti questi pezzi assieme, apri
-`example_optimized.py`.
+`example.py`.
 
 ## 4. Controllare sempre gli allarmi
 
@@ -120,58 +118,14 @@ DY110_reset_alarms()
 - **Le funzioni restituiscono `None`** → c'è stato un errore di rete
   durante quella chiamata (stampato/loggato come `Socket error: ...`).
   Non è un crash: puoi semplicemente riprovare.
-- **Il logging su CSV non si ferma** → se usi `ACS_DY110_optimized.py`,
-  passa uno `stop_event` (vedi esempio sopra) invece di uccidere il
-  processo; con `ACS_DY110.py` (versione originale) non è possibile
-  fermarlo in modo pulito, va chiuso il programma.
-- **Le cartelle `data/` o `logs/` non esistono** → con
-  `ACS_DY110_optimized.py`, `create_data_file()` le crea da solo; con
-  `ACS_DY110.py` vanno create a mano prima di lanciare lo script.
+- **Il logging su CSV non si ferma** → passa uno `stop_event` a
+  `DY110_log_sensor_data` (vedi §3) invece di uccidere il processo.
+- **Le cartelle `data/` o `logs/` non esistono** → `create_data_file()`
+  crea da sola la cartella `data/`; per i log con `logging.basicConfig`
+  (vedi `example.py`) la cartella `logs/` va creata una volta con
+  `os.makedirs("logs", exist_ok=True)`, già incluso nell'esempio.
 
-## 6. Cosa cambia nella versione ottimizzata
-
-`ACS_DY110_optimized.py` parla con il PLC esattamente come l'originale
-(stessi indirizzi, stesse lunghezze, stessi byte inviati): non cambia
-nessun comportamento verso la camera climatica. Cambia solo il codice
-attorno:
-
-- **Niente più ~20 copie della stessa connessione TCP scritta a mano.**
-  Nell'originale, ogni funzione ricostruiva a mano l'header a 16 byte e
-  apriva/chiudeva una socket con lo stesso blocco try/except/finally.
-  Ora c'è un'unica funzione che costruisce l'header (`_frame_header`) e
-  due funzioni condivise per leggere/scrivere (`_s7_read`, `_s7_write`).
-  Meno codice duplicato, meno occasioni di errore nel copiare un byte
-  sbagliato.
-- **Logging dei dati più veloce e più leggero per il PLC.** Nell'originale,
-  `DY110_log_sensor_data` chiamava 4 funzioni (`..._temperature_setpoint`,
-  `..._relative_humidity_setpoint`, `..._read_temperature`,
-  `..._read_relative_humidity`), ciascuna delle quali rifaceva **da
-  capo** un'intera lettura di stato o di setpoint: 4 connessioni al PLC
-  per ogni singolo campione. Ora lo stato e i setpoint vengono letti
-  **una sola volta** a campione (2 connessioni invece di 4).
-- **Rimosso un `time.sleep(1)` inutile** che nell'originale era dentro
-  `DY110_read_setpoints`, dopo che i dati erano già stati letti e
-  decodificati: ritardava solo la chiusura della socket. Con il punto
-  precedente, questo significa che un ciclo di logging a `interval=1`
-  nell'originale impiegava realmente **~3 secondi** per campione invece
-  di 1.
-- **Il logging si può fermare in modo pulito**, passando un
-  `threading.Event` a `DY110_log_sensor_data` (vedi §3); nell'originale
-  l'unico modo era terminare il processo.
-- **Le cartelle `data/` e `logs/` vengono create automaticamente** se
-  non esistono già.
-- **Rimossa `DY110_set_temperature`**: nella versione originale questa
-  funzione leggeva i vecchi setpoint e basta, senza fare nient'altro
-  (era codice incompleto/morto, non collegato a nessun comando verso il
-  PLC). Per impostare la temperatura usare
-  `DY110_set_temperature_humidity_setpoints(...)`.
-
-L'interfaccia pubblica (nomi e argomenti delle funzioni) è la stessa:
-uno script scritto per `ACS_DY110.py` funziona anche sostituendo
-l'import con `ACS_DY110_optimized`, salvo per `DY110_set_temperature`
-(che comunque non faceva nulla di utile).
-
-## 7. Note di sicurezza
+## 6. Note di sicurezza
 
 - Non lasciare la camera accesa e incustodita senza aver verificato gli
   allarmi e i setpoint.
@@ -182,5 +136,5 @@ l'import con `ACS_DY110_optimized`, salvo per `DY110_set_temperature`
   controlla sempre lo stato (`DY110_read_control_status()`,
   `DY110_is_chamber_on()`) dopo aver inviato un comando.
 - Il timeout di rete di default è 6 secondi (`SOCKET_TIMEOUT` in
-  `ACS_DY110_optimized.py`): se la rete è lenta/instabile, le chiamate
-  possono bloccarsi fino a quel tempo prima di segnalare un errore.
+  `ACS_DY110.py`): se la rete è lenta/instabile, le chiamate possono
+  bloccarsi fino a quel tempo prima di segnalare un errore.

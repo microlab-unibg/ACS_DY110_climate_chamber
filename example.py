@@ -1,9 +1,9 @@
 """
-example_optimized.py
+example.py
 
-Esempio minimo di utilizzo di ACS_DY110_optimized.py per far partire un
-test con la camera climatica ACS DY110, loggare i dati su CSV e fermare
-tutto in modo pulito.
+Esempio minimo di utilizzo di ACS_DY110.py per far partire un test con
+la camera climatica ACS DY110, loggare i dati su CSV e fermare tutto in
+modo pulito.
 
 Vedi README.md per la guida completa.
 
@@ -18,7 +18,7 @@ import logging
 from datetime import datetime
 from threading import Thread, Event
 
-from ACS_DY110_optimized import (
+from ACS_DY110 import (
     DY110_read_alarms,
     DY110_read_status,
     DY110_start_chamber,

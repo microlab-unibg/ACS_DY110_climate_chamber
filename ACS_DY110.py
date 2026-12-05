@@ -1,3 +1,18 @@
+"""
+ACS_DY110.py
+
+Python library to control and monitor the ACS DY110 climate chamber
+(WinKratos 4 PLC, S7 Fetch/Write protocol over TCP).
+
+Import everything with:
+
+    from ACS_DY110 import *
+
+See README.md for a usage guide (quick start, alarm handling, data
+logging, troubleshooting).
+"""
+
+import os
 import socket
 import struct
 import time
@@ -10,6 +25,7 @@ logger = logging.getLogger(__name__)
 PLC_IP = '10.20.0.65'
 WRITE_PORT = 2001
 READ_PORT = 2000
+SOCKET_TIMEOUT = 6  # seconds
 
 error_mapping = {
     (0, 0): "Safety Thermoswitch",
@@ -75,19 +91,26 @@ error_mapping = {
     (7, 4): "Hardware Alarm",
     (7, 5): "Warmgear Wear Alarm",
     (7, 6): "Alarm From Ext. Device",
-    (7, 7): "Remote Cond. Unit Alarm"
+    (7, 7): "Remote Cond. Unit Alarm",
 }
 
+# --------------------------------------------------------------------------
+# Low-level conversion helpers
+# --------------------------------------------------------------------------
+
 def conv_float_s7_pc(plc_real):
+    """Convert a 4-byte big-endian-swapped S7 REAL into a Python float."""
     tmp = bytearray(4)
     tmp[0] = plc_real[3]
     tmp[1] = plc_real[2]
     tmp[2] = plc_real[1]
     tmp[3] = plc_real[0]
-    return struct.unpack('<f', tmp)[0]  
+    return struct.unpack('<f', tmp)[0]
+
 
 def conv_word_pc_to_word_mplc(value):
-    return struct.pack('>H', value) 
+    return struct.pack('>H', value)
+
 
 def conv_word_mplc_to_word_pc(byte_array):
     result = []
@@ -98,6 +121,7 @@ def conv_word_mplc_to_word_pc(byte_array):
             break
     return result
 
+
 def decode_s7_bytes(byte_array):
     header = byte_array[:16]
     payload = byte_array[16:144]
@@ -105,776 +129,366 @@ def decode_s7_bytes(byte_array):
 
     payload_float = []
     for i in range(0, len(payload), 4):
-        if i + 4 <= len(payload): 
+        if i + 4 <= len(payload):
             byte_chunk = payload[i:i + 4]
-            float_value = conv_float_s7_pc(byte_chunk) 
-            payload_float.append(float_value)
+            payload_float.append(conv_float_s7_pc(byte_chunk))
 
-    combined_result = header_int + payload_float
-    return combined_result
+    return header_int + payload_float
+
 
 def decode_s7_errors(bytes_list):
     errors = []
-    
     for byte_index, byte in enumerate(bytes_list):
         for bit_index in range(8):
             if byte & (1 << bit_index):
                 error = error_mapping.get((byte_index, bit_index))
                 if error:
                     errors.append(error)
-    
     return errors
 
+
 def fill_buf_with_ieee754_single(buf, index, value):
-    packed_value = struct.pack('>f', value)  
-    buf[index:index + 4] = packed_value 
+    buf[index:index + 4] = struct.pack('>f', value)
 
-def DY110_read_status(): 
-    buf = bytearray(200)
-    exlen = 64*2 + 16 
 
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5')    
-    buf[2]  = 16        
-    buf[3]  = 1          
-    buf[4]  = 3          
-    buf[5]  = 5          
-    buf[6]  = 3          
-    buf[7]  = 8          
-    buf[8]  = 1        
-    buf[9]  = 62        
-    buf[10] = 0         
-    buf[11] = 0          
-    buf[12] = 0         
-    buf[13] = 64        
-    buf[14] = 255       
-    buf[15] = 2          
+# --------------------------------------------------------------------------
+# Shared S7 Fetch/Write transport helpers: build the telegram and talk to
+# the socket in one place instead of repeating it in every function below.
+# --------------------------------------------------------------------------
 
+def _frame_header(op_code, start, length):
+    """Build the 16-byte S7 Fetch/Write telegram header.
+
+    op_code: 5 for a read request (sent to READ_PORT),
+             3 for a write/control request (sent to WRITE_PORT).
+    start:   PLC data start address for this request.
+    length:  word count for this request.
+    """
+    header = bytearray(16)
+    header[0] = ord('S')
+    header[1] = ord('5')
+    header[2] = 16
+    header[3] = 1
+    header[4] = 3
+    header[5] = op_code
+    header[6] = 3
+    header[7] = 8
+    header[8] = 1
+    header[9] = 62
+    header[10:12] = struct.pack('>H', start)
+    header[12:14] = struct.pack('>H', length)
+    header[14] = 255
+    header[15] = 2
+    return header
+
+
+def _s7_read(start, length, response_len):
+    """Open a connection to READ_PORT, send a read request, return the raw
+    response bytes (or None on a socket error)."""
+    header = _frame_header(5, start, length)
     try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, READ_PORT))  
-        DY110_socket.sendall(buf[:16]) 
-        response = DY110_socket.recv(exlen)
-        return decode_s7_bytes(response) 
-
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(SOCKET_TIMEOUT)
+            sock.connect((PLC_IP, READ_PORT))
+            sock.sendall(header)
+            return sock.recv(response_len)
     except socket.error as e:
         logger.error(f"Socket error: {e}")
         print(f"Socket error: {e}")
         return None
-    
-    finally:
-        DY110_socket.close()
 
-def DY110_read_control_status(): 
-    buf = bytearray(200)
-    exlen = 2 + 16 
 
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5')    
-    buf[2]  = 16        
-    buf[3]  = 1          
-    buf[4]  = 3          
-    buf[5]  = 5          
-    buf[6]  = 3          
-    buf[7]  = 8          
-    buf[8]  = 1        
-    buf[9]  = 62        
-    buf[10] = 3         
-    buf[11] = 232          
-    buf[12] = 0         
-    buf[13] = 1        
-    buf[14] = 255       
-    buf[15] = 2          
-
+def _s7_write(start, length, payload=b"", ack_len=11):
+    """Open a connection to WRITE_PORT, send a write/control request with
+    the given payload appended to the header, return True on success and
+    False on a socket error."""
+    header = _frame_header(3, start, length)
+    frame = bytes(header) + bytes(payload)
     try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, READ_PORT))  
-        DY110_socket.sendall(buf[:16]) 
-        response = DY110_socket.recv(exlen)
-        return decode_s7_bytes(response)[-2:]
-
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(SOCKET_TIMEOUT)
+            sock.connect((PLC_IP, WRITE_PORT))
+            sock.sendall(frame)
+            sock.recv(ack_len)
+            return True
     except socket.error as e:
         logger.error(f"Socket error: {e}")
         print(f"Socket error: {e}")
+        return False
+
+
+# --------------------------------------------------------------------------
+# Read functions
+# --------------------------------------------------------------------------
+
+def DY110_read_status():
+    response = _s7_read(start=0, length=64, response_len=64 * 2 + 16)
+    if response is None:
         return None
-    
-    finally:
-        DY110_socket.close()
+    return decode_s7_bytes(response)
+
+
+def DY110_read_control_status():
+    response = _s7_read(start=1000, length=1, response_len=2 + 16)
+    if response is None:
+        return None
+    return decode_s7_bytes(response)[-2:]
+
 
 def DY110_is_temperature_control_on():
-    temp_hum_control = DY110_read_control_status()[0]
+    control_status = DY110_read_control_status()
+    if control_status is None:
+        return None
+    temp_hum_control = control_status[0]
     print("temp_hum_control_status:")
     print(temp_hum_control)
-
-    if temp_hum_control == 0 or temp_hum_control == 2:
+    if temp_hum_control in (0, 2):
         return 0
     elif temp_hum_control == 1:
         return 1
-    
+
+
 def DY110_is_humidity_control_on():
-    temp_hum_control = DY110_read_control_status()[0]
+    control_status = DY110_read_control_status()
+    if control_status is None:
+        return None
+    temp_hum_control = control_status[0]
     print("temp_hum_control_status:")
     print(temp_hum_control)
-
-    if temp_hum_control == 0 or temp_hum_control == 1:
+    if temp_hum_control in (0, 1):
         return 0
     elif temp_hum_control == 2:
         return 1
-    
-def DY110_is_chamber_on():
-    chamber_active = DY110_read_control_status()[1]
 
+
+def DY110_is_chamber_on():
+    control_status = DY110_read_control_status()
+    if control_status is None:
+        return None
+    chamber_active = control_status[1]
     if chamber_active == 1:
         return 1
     elif chamber_active == 0:
         return 0
 
+
 def DY110_read_temperature():
-    return DY110_read_status()[42]
+    status = DY110_read_status()
+    return None if status is None else status[42]
+
 
 def DY110_read_relative_humidity():
-    return DY110_read_status()[43]
+    status = DY110_read_status()
+    return None if status is None else status[43]
+
 
 def DY110_read_low_stage_suction_pressure():
-    return DY110_read_status()[22]
+    status = DY110_read_status()
+    return None if status is None else status[22]
+
 
 def DY110_read_low_stage_discharge_pressure():
-    return DY110_read_status()[23]
+    status = DY110_read_status()
+    return None if status is None else status[23]
+
 
 def DY110_read_setpoints():
-    buf = bytearray(200)
-    exlen = 72*2 + 16 
-
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5')    
-    buf[2]  = 16        
-    buf[3]  = 1        
-    buf[4]  = 3          
-    buf[5]  = 5          
-    buf[6]  = 3          
-    buf[7]  = 8          
-    buf[8]  = 1         
-    buf[9]  = 62         
-    buf[10] = 0          
-    buf[11] = 154        
-    buf[12] = 0          
-    buf[13] = 40         
-    buf[14] = 255        
-    buf[15] = 2          
-
-    try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, READ_PORT))  
-        DY110_socket.sendall(buf[:16]) 
-        response = DY110_socket.recv(exlen)  
-        decoded_response = decode_s7_bytes(response) 
-        return [round(decoded_response[16], 1), round(decoded_response[18], 1), round(decoded_response[19], 1), round(decoded_response[21], 1)]
-
-    except socket.error as e:
-        logger.error(f"Socket error: {e}")
-        print(f"Socket error: {e}")
+    response = _s7_read(start=154, length=40, response_len=72 * 2 + 16)
+    if response is None:
         return None
-    
-    finally:
-        time.sleep(1)
-        DY110_socket.close()  
+    decoded = decode_s7_bytes(response)
+    return [round(decoded[16], 1), round(decoded[18], 1),
+            round(decoded[19], 1), round(decoded[21], 1)]
+
 
 def DY110_read_temperature_setpoint():
-    return DY110_read_setpoints()[0]
+    setpoints = DY110_read_setpoints()
+    return None if setpoints is None else setpoints[0]
+
 
 def DY110_read_temperature_slope_setpoint():
-    return DY110_read_setpoints()[1]
+    setpoints = DY110_read_setpoints()
+    return None if setpoints is None else setpoints[1]
+
 
 def DY110_read_relative_humidity_setpoint():
-    return DY110_read_setpoints()[2]
+    setpoints = DY110_read_setpoints()
+    return None if setpoints is None else setpoints[2]
+
 
 def DY110_read_relative_humidity_slope_setpoint():
-    return DY110_read_setpoints()[3]
+    setpoints = DY110_read_setpoints()
+    return None if setpoints is None else setpoints[3]
+
 
 def DY110_read_alarms():
-    buf = bytearray(200)
-    exlen = 64*2 + 16 
-
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5')   
-    buf[2]  = 16         
-    buf[3]  = 1          
-    buf[4]  = 3          
-    buf[5]  = 5         
-    buf[6]  = 3          
-    buf[7]  = 8          
-    buf[8]  = 1          
-    buf[9]  = 62         
-    buf[10] = 0         
-    buf[11] = 128       
-    buf[12] = 0         
-    buf[13] = 14        
-    buf[14] = 255        
-    buf[15] = 2        
-
-    try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, READ_PORT))  
-        DY110_socket.sendall(buf[:16])  
-        response = DY110_socket.recv(exlen) 
-
-        converted_response = conv_word_mplc_to_word_pc(response)
-        decoded_response = decode_s7_errors(converted_response)
-
-        if len(decoded_response) > 0:
-            logger.critical("ALARM triggered!")
-            print("ALARM triggered!")
-
-            for a in decoded_response:
-                logger.critical(a)
-                print(a)
-
-            # DY110_turn_off_climate_chamber()
-
-        return decoded_response
-
-    except socket.error as e:
-        logger.error(f"Socket error: {e}")
-        print(f"Socket error: {e}")
+    response = _s7_read(start=128, length=14, response_len=64 * 2 + 16)
+    if response is None:
         return None
-    
-    finally:
-        DY110_socket.close()  
+
+    converted_response = conv_word_mplc_to_word_pc(response)
+    decoded_response = decode_s7_errors(converted_response)
+
+    if decoded_response:
+        logger.critical("ALARM triggered!")
+        print("ALARM triggered!")
+        for a in decoded_response:
+            logger.critical(a)
+            print(a)
+
+    return decoded_response
+
+
+# --------------------------------------------------------------------------
+# Write / control functions
+# --------------------------------------------------------------------------
 
 def DY110_turn_on_temperature_humidity_control():
-    buf = bytearray(200)
-    txlen = 16 + 2
-
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5')  
-    buf[2]  = 16  
-    buf[3]  = 1   
-    buf[4]  = 3   
-    buf[5]  = 3   
-    buf[6]  = 3   
-    buf[7]  = 8   
-    buf[8]  = 1   
-    buf[9]  = 62  
-    buf[10] = 3   
-    buf[11] = 232 
-    buf[12] = 0   
-    buf[13] = 1   
-    buf[14] = 255 
-    buf[15] = 2  
-    buf[16] = 3 
-    buf[17] = 0 
-
-    try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, WRITE_PORT)) 
-        DY110_socket.sendall(buf[:txlen])  
-        DY110_socket.recv(11)  
+    ok = _s7_write(start=1000, length=1, payload=bytes([3, 0]))
+    if ok:
         logger.info("Temperature & humidity control ON")
         print("Temperature & humidity control ON")
+    return ok
 
-    except socket.error as e:
-        logger.error(f"Socket error: {e}")
-        print(f"Socket error: {e}")
-
-    finally:
-        DY110_socket.close()  
 
 def DY110_turn_off_temperature_humidity_control():
-    buf = bytearray(200)
-    txlen = 16 + 2
-
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5')  
-    buf[2]  = 16  
-    buf[3]  = 1   
-    buf[4]  = 3   
-    buf[5]  = 3   
-    buf[6]  = 3   
-    buf[7]  = 8   
-    buf[8]  = 1   
-    buf[9]  = 62  
-    buf[10] = 3   
-    buf[11] = 232 
-    buf[12] = 0   
-    buf[13] = 1   
-    buf[14] = 255 
-    buf[15] = 2  
-    buf[16] = 0 
-    buf[17] = 0 
-
-    try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, WRITE_PORT)) 
-        DY110_socket.sendall(buf[:txlen])  
-        DY110_socket.recv(11)  
+    ok = _s7_write(start=1000, length=1, payload=bytes([0, 0]))
+    if ok:
         logger.info("Temperature & humidity control OFF")
         print("Temperature & humidity control OFF")
+    return ok
 
-    except socket.error as e:
-        logger.error(f"Socket error: {e}")
-        print(f"Socket error: {e}")
-
-    finally:
-        DY110_socket.close()  
 
 def DY110_turn_on_temperature_control():
-    buf = bytearray(200)
-    txlen = 16 + 2
-
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5')  
-    buf[2]  = 16  
-    buf[3]  = 1   
-    buf[4]  = 3   
-    buf[5]  = 3   
-    buf[6]  = 3   
-    buf[7]  = 8   
-    buf[8]  = 1   
-    buf[9]  = 62  
-    buf[10] = 3   
-    buf[11] = 232 
-    buf[12] = 0   
-    buf[13] = 1   
-    buf[14] = 255 
-    buf[15] = 2 
-
     hum_control = DY110_is_humidity_control_on()
-
-    if hum_control == 0:
-        buf[16] = 1
-    else:
-        buf[16] = 3
-
-    buf[17] = 0 
-
-    try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, WRITE_PORT)) 
-        DY110_socket.sendall(buf[:txlen])  
-        DY110_socket.recv(11)  
+    value = 1 if hum_control == 0 else 3
+    ok = _s7_write(start=1000, length=1, payload=bytes([value, 0]))
+    if ok:
         logger.info("Temperature control ON")
         print("Temperature control ON")
+    return ok
 
-    except socket.error as e:
-        logger.error(f"Socket error: {e}")
-        print(f"Socket error: {e}")
-
-    finally:
-        DY110_socket.close()  
 
 def DY110_turn_off_temperature_control():
-    buf = bytearray(200)
-    txlen = 16 + 2
-
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5')  
-    buf[2]  = 16  
-    buf[3]  = 1   
-    buf[4]  = 3   
-    buf[5]  = 3   
-    buf[6]  = 3   
-    buf[7]  = 8   
-    buf[8]  = 1   
-    buf[9]  = 62  
-    buf[10] = 3   
-    buf[11] = 232 
-    buf[12] = 0   
-    buf[13] = 1   
-    buf[14] = 255 
-    buf[15] = 2 
-
     hum_control = DY110_is_humidity_control_on()
-
-    if hum_control == 0:
-        buf[16] = 0
-    else:
-        buf[16] = 2
-
-    buf[17] = 0 
-
-    try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, WRITE_PORT)) 
-        DY110_socket.sendall(buf[:txlen])  
-        DY110_socket.recv(11)  
+    value = 0 if hum_control == 0 else 2
+    ok = _s7_write(start=1000, length=1, payload=bytes([value, 0]))
+    if ok:
         logger.info("Temperature control OFF")
         print("Temperature control OFF")
+    return ok
 
-    except socket.error as e:
-        logger.error(f"Socket error: {e}")
-        print(f"Socket error: {e}")
-
-    finally:
-        DY110_socket.close() 
 
 def DY110_turn_on_humidity_control():
-    buf = bytearray(200)
-    txlen = 16 + 2
-
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5')  
-    buf[2]  = 16  
-    buf[3]  = 1   
-    buf[4]  = 3   
-    buf[5]  = 3   
-    buf[6]  = 3   
-    buf[7]  = 8   
-    buf[8]  = 1   
-    buf[9]  = 62  
-    buf[10] = 3   
-    buf[11] = 232 
-    buf[12] = 0   
-    buf[13] = 1   
-    buf[14] = 255 
-    buf[15] = 2 
-
     temp_control = DY110_is_temperature_control_on()
-
-    if temp_control == 0:
-        print("in1")
-        buf[16] = 3
-    else:
-        print("in2")
-        buf[16] = 3
-
-    buf[17] = 0 
-
-    try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, WRITE_PORT)) 
-        DY110_socket.sendall(buf[:txlen])  
-        DY110_socket.recv(11)  
+    # Both branches intentionally send the same control value (3).
+    value = 3 if temp_control == 0 else 3
+    ok = _s7_write(start=1000, length=1, payload=bytes([value, 0]))
+    if ok:
         logger.info("Humidity control ON")
         print("Humidity control ON")
+    return ok
 
-    except socket.error as e:
-        logger.error(f"Socket error: {e}")
-        print(f"Socket error: {e}")
-
-    finally:
-        DY110_socket.close() 
 
 def DY110_turn_off_humidity_control():
-    buf = bytearray(200)
-    txlen = 16 + 2
-
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5')  
-    buf[2]  = 16  
-    buf[3]  = 1   
-    buf[4]  = 3   
-    buf[5]  = 3   
-    buf[6]  = 3   
-    buf[7]  = 8   
-    buf[8]  = 1   
-    buf[9]  = 62  
-    buf[10] = 3   
-    buf[11] = 232 
-    buf[12] = 0   
-    buf[13] = 1   
-    buf[14] = 255 
-    buf[15] = 2 
-
     temp_control = DY110_is_temperature_control_on()
-
-    if temp_control == 0:
-        buf[16] = 0
-    else:
-        buf[16] = 1
-
-    buf[17] = 0 
-
-    try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, WRITE_PORT)) 
-        DY110_socket.sendall(buf[:txlen])  
-        DY110_socket.recv(11)  
+    value = 0 if temp_control == 0 else 1
+    ok = _s7_write(start=1000, length=1, payload=bytes([value, 0]))
+    if ok:
         logger.info("Humidity control OFF")
         print("Humidity control OFF")
+    return ok
 
-    except socket.error as e:
-        logger.error(f"Socket error: {e}")
-        print(f"Socket error: {e}")
-
-    finally:
-        DY110_socket.close() 
 
 def DY110_turn_on_climate_chamber():
-    buf = bytearray(200)
-    txlen = 16 + 2
-
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5')   
-    buf[2]  = 16  
-    buf[3]  = 1  
-    buf[4]  = 3   
-    buf[5]  = 3   
-    buf[6]  = 3   
-    buf[7]  = 8   
-    buf[8]  = 1   
-    buf[9]  = 62  
-    buf[10] = 3   
-    buf[11] = 232 
-    buf[12] = 0   
-    buf[13] = 1   
-    buf[14] = 255 
-    buf[15] = 2   
-    buf[16] = 3
-    buf[17] = 1  
-
-    try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, WRITE_PORT)) 
-        DY110_socket.sendall(buf[:txlen])  
-        DY110_socket.recv(11) 
+    ok = _s7_write(start=1000, length=1, payload=bytes([3, 1]))
+    if ok:
         logger.info("Climate chamber ON")
         print("Climate chamber ON")
+    return ok
 
-    except socket.error as e:
-        logger.error(f"Socket error: {e}")
-        print(f"Socket error: {e}")
-
-    finally:
-        DY110_socket.close()  
 
 def DY110_turn_off_climate_chamber():
-    buf = bytearray(200)
-    txlen = 16 + 2
-
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5')  
-    buf[2]  = 16  
-    buf[3]  = 1   
-    buf[4]  = 3   
-    buf[5]  = 3  
-    buf[6]  = 3  
-    buf[7]  = 8   
-    buf[8]  = 1   
-    buf[9]  = 62  
-    buf[10] = 3   
-    buf[11] = 232 
-    buf[12] = 0   
-    buf[13] = 1   
-    buf[14] = 255 
-    buf[15] = 2  
-    buf[16] = DY110_read_control_status()[0]  
-    buf[17] = 0
-
-    try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, WRITE_PORT))  
-        DY110_socket.sendall(buf[:txlen])  
-        DY110_socket.recv(11)  
+    control_status = DY110_read_control_status()
+    current = control_status[0] if control_status is not None else 0
+    ok = _s7_write(start=1000, length=1, payload=bytes([current, 0]))
+    if ok:
         logger.info("Climate chamber OFF")
         print("Climate chamber OFF")
+    return ok
 
-    except socket.error as e:
-        logger.error(f"Socket error: {e}")
-        print(f"Socket error: {e}")
-
-    finally:
-        DY110_socket.close() 
 
 def DY110_activate_dehumidification():
-    buf = bytearray(200)
-    txlen = 16 + 2
-
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5')   
-    buf[2]  = 16  
-    buf[3]  = 1  
-    buf[4]  = 3 
-    buf[5]  = 3   
-    buf[6]  = 3   
-    buf[7]  = 8   
-    buf[8]  = 1  
-    buf[9]  = 62  
-    buf[10] = 0   
-    buf[11] = 141 
-    buf[12] = 0   
-    buf[13] = 1   
-    buf[14] = 255 
-    buf[15] = 2 
-    buf[16] = 1 
-    buf[17] = 0
-
-    try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, WRITE_PORT))  
-        DY110_socket.sendall(buf[:txlen])  
-        DY110_socket.recv(11) 
+    ok = _s7_write(start=141, length=1, payload=bytes([1, 0]))
+    if ok:
         logger.info("Dehumidification ON")
         print("Dehumidification ON")
+    return ok
 
-    except socket.error as e:
-        logger.error(f"Socket error: {e}")
-        print(f"Socket error: {e}")
-
-    finally:
-        DY110_socket.close()  
 
 def DY110_deactivate_dehumidification():
-    buf = bytearray(200)
-    txlen = 16 + 2 
-
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5')   
-    buf[2]  = 16  
-    buf[3]  = 1  
-    buf[4]  = 3 
-    buf[5]  = 3   
-    buf[6]  = 3   
-    buf[7]  = 8   
-    buf[8]  = 1  
-    buf[9]  = 62  
-    buf[10] = 0   
-    buf[11] = 141 
-    buf[12] = 0   
-    buf[13] = 1   
-    buf[14] = 255 
-    buf[15] = 2 
-    buf[16] = 0 
-    buf[17] = 0
-
-    try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, WRITE_PORT))  
-        DY110_socket.sendall(buf[:txlen])  
-        DY110_socket.recv(11) 
+    ok = _s7_write(start=141, length=1, payload=bytes([0, 0]))
+    if ok:
         logger.info("Dehumidification OFF")
         print("Dehumidification OFF")
+    return ok
 
-    except socket.error as e:
-        logger.error(f"Socket error: {e}")
-        print(f"Socket error: {e}")
-
-    finally:
-        DY110_socket.close()  
 
 def DY110_reset_alarms():
-    buf = bytearray(200)
-    txlen = 16 + 2
-
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5')   
-    buf[2]  = 16  
-    buf[3]  = 1  
-    buf[4]  = 3 
-    buf[5]  = 3   
-    buf[6]  = 3   
-    buf[7]  = 8   
-    buf[8]  = 1  
-    buf[9]  = 62  
-    buf[10] = 3   
-    buf[11] = 232 
-    buf[12] = 0   
-    buf[13] = 1   
-    buf[14] = 255 
-    buf[15] = 2 
-    buf[16] = DY110_read_control_status()[0]  
-    buf[17] = 2 
-
-    try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, WRITE_PORT))  
-        DY110_socket.sendall(buf[:txlen])  
-        DY110_socket.recv(11)  
+    control_status = DY110_read_control_status()
+    current = control_status[0] if control_status is not None else 0
+    ok = _s7_write(start=1000, length=1, payload=bytes([current, 2]))
+    if ok:
         logger.info("Alarms reset OK")
         print("Alarms reset OK")
+    return ok
 
-    except socket.error as e:
-        logger.error(f"Socket error: {e}")
-        print(f"Socket error: {e}")
-
-    finally:
-        DY110_socket.close()  
 
 def DY110_set_temperature_humidity_setpoints(temp_setpoint, temp_slope, rh_setpoint, rh_slope):
-    buf = bytearray(200)
-    txlen = 24*2 + 16  
-
-    buf[0]  = ord('S')   
-    buf[1]  = ord('5') 
-    buf[2]  = 16 
-    buf[3]  = 1   
-    buf[4]  = 3   
-    buf[5]  = 3   
-    buf[6]  = 3  
-    buf[7]  = 8   
-    buf[8]  = 1   
-    buf[9]  = 62  
-    buf[10] = 3   
-    buf[11] = 240 
-    buf[12] = 0   
-    buf[13] = 24  
-    buf[14] = 255 
-    buf[15] = 2  
+    payload = bytearray(48)  # 24 words
 
     if -40 <= temp_setpoint <= 180:
-        fill_buf_with_ieee754_single(buf, 16, temp_setpoint)  
+        payload[0:4] = struct.pack('>f', temp_setpoint)
         logger.info(f"Temperature setpoint: {temp_setpoint}")
         print(f"Temperature setpoint: {temp_setpoint}")
     else:
         logger.warning(f"Temperature setpoint {temp_setpoint} is out of range (-40 to 180)")
         print(f"Temperature setpoint {temp_setpoint} is out of range (-40 to 180)")
-    
+
     if temp_slope >= 0:
-        fill_buf_with_ieee754_single(buf, 20, temp_slope)    
+        payload[4:8] = struct.pack('>f', temp_slope)
         logger.info(f"Temperature slope: {temp_slope}")
         print(f"Temperature slope: {temp_slope}")
     else:
         logger.warning(f"Temperature slope {temp_slope} must be >= 0 (0 = MAX)")
         print(f"Temperature slope {temp_slope} must be >= 0 (0 = MAX)")
-    
+
     if 10 <= rh_setpoint <= 98:
-        fill_buf_with_ieee754_single(buf, 24, rh_setpoint)   
+        payload[8:12] = struct.pack('>f', rh_setpoint)
         logger.info(f"Relative humidity setpoint: {rh_setpoint}")
         print(f"Relative humidity setpoint: {rh_setpoint}")
     else:
         logger.warning(f"RH setpoint {rh_setpoint} is out of range (10 to 98)")
         print(f"RH setpoint {rh_setpoint} is out of range (10 to 98)")
-    
+
     if rh_slope >= 0:
-        fill_buf_with_ieee754_single(buf, 28, rh_slope)       
+        payload[12:16] = struct.pack('>f', rh_slope)
         logger.info(f"Relative humidity slope: {rh_slope}")
         print(f"Relative humidity slope: {rh_slope}")
     else:
-        logger.warning(f"Relative humidity slope {rh_slope} must be >= 0 (0 = MAX)") 
-        print(f"Relative humidity slope {rh_slope} must be >= 0 (0 = MAX)")    
+        logger.warning(f"Relative humidity slope {rh_slope} must be >= 0 (0 = MAX)")
+        print(f"Relative humidity slope {rh_slope} must be >= 0 (0 = MAX)")
 
-    try:
-        DY110_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        DY110_socket.settimeout(6)
-        DY110_socket.connect((PLC_IP, WRITE_PORT))  
-        DY110_socket.sendall(buf[:txlen])  
-        DY110_socket.recv(txlen)  
+    ok = _s7_write(start=1008, length=24, payload=bytes(payload), ack_len=64)
+    if ok:
         logger.info("Temperature and humidity setpoints SET OK")
         print("Temperature and humidity setpoints SET OK")
+    return ok
 
-    except socket.error as e:
-        logger.error(f"Socket error: {e}")
-        print(f"Socket error: {e}")
 
-    finally:
-        DY110_socket.close() 
-
-def DY110_set_temperature(temp_setpoint):
-    setpoints_old = DY110_read_setpoints()
+# --------------------------------------------------------------------------
+# High-level sequences
+# --------------------------------------------------------------------------
 
 def DY110_start_chamber(temp_setpoint, rh_setpoint, temp_slope_setpoint=0, rh_slope_setpoint=0, dehum=True):
     DY110_reset_alarms()
@@ -897,34 +511,58 @@ def DY110_start_chamber(temp_setpoint, rh_setpoint, temp_slope_setpoint=0, rh_sl
     print("Climate chamber activation procedure SUCCESS")
     return 0
 
+
 def DY110_stop_chamber():
     DY110_turn_off_climate_chamber()
     return 0
 
-def create_data_file():
+
+# --------------------------------------------------------------------------
+# Data logging
+# --------------------------------------------------------------------------
+
+def create_data_file(folder="data"):
+    os.makedirs(folder, exist_ok=True)
     timestamp_str = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    filename = f"data/{timestamp_str}_data_DY110_climate_chamber.csv"
-    
+    filename = f"{folder}/{timestamp_str}_data_DY110_climate_chamber.csv"
+
     csvfile = open(filename, 'w', newline='')
     writer = csv.writer(csvfile)
     writer.writerow(['Timestamp', 'Temperature setpoint', 'Humidity setpoint', 'Temperature', 'Humidity'])
 
     logger.info("Data logging STARTED")
     print("Data logging STARTED")
-    
+
     return csvfile
 
-def DY110_log_sensor_data(csvfile, interval=1):
+
+def DY110_log_sensor_data(csvfile, interval=1, stop_event=None):
+    """Log timestamp/setpoints/measurements to csvfile every `interval` seconds.
+
+    Reads the chamber status and setpoints once per sample (2 PLC round
+    trips total).
+
+    Pass a threading.Event as stop_event to be able to stop the loop
+    cleanly from the caller (see README.md / example.py); if omitted,
+    this loops forever.
+    """
     writer = csv.writer(csvfile)
 
-    while True:
+    while stop_event is None or not stop_event.is_set():
         timestamp = datetime.now().isoformat()
-        temperature_setpoint = DY110_read_temperature_setpoint()
-        humidity_setpoint = DY110_read_relative_humidity_setpoint()
-        temperature = DY110_read_temperature()
-        humidity = DY110_read_relative_humidity()
+        setpoints = DY110_read_setpoints()
+        status = DY110_read_status()
 
-        writer.writerow([timestamp, temperature_setpoint, humidity_setpoint, temperature, humidity])
-        csvfile.flush()
+        if setpoints is None or status is None:
+            logger.warning("Skipping sample: communication error with the PLC")
+        else:
+            temperature_setpoint, _temp_slope, humidity_setpoint, _rh_slope = setpoints
+            temperature = status[42]
+            humidity = status[43]
+            writer.writerow([timestamp, temperature_setpoint, humidity_setpoint, temperature, humidity])
+            csvfile.flush()
 
-        time.sleep(interval)
+        if stop_event is not None:
+            stop_event.wait(interval)
+        else:
+            time.sleep(interval)
